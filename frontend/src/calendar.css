@@ -16,6 +16,10 @@
   background: #fbfcfa;
 }
 .readonly-details { white-space: pre-line; line-height: 1.55; }
+.notification-choice { margin: 1.1rem 0 0; padding: .8rem 1rem .9rem; border: 1px solid var(--line); border-radius: 10px; background: #fbfcfa; }
+.notification-choice legend { padding: 0 .35rem; color: var(--ink); font-weight: 750; }
+.notification-choice .check { margin: .45rem 0 0; color: var(--ink); }
+.notification-choice .check input { flex: 0 0 auto; width: 1rem; height: 1rem; margin: 0; }
 .inline-attachment-icon { display:inline-block; vertical-align:-2px; margin-left:.2rem; flex:none; }
 .event-attachments { margin-top:1.2rem; border-top:1px solid var(--line); padding-top:1rem; }
 .event-attachments h3 { display:flex; align-items:center; gap:.45rem; margin:.15rem 0 .75rem; font-size:1rem; }

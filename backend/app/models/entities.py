@@ -181,6 +181,17 @@ class CalendarEvent(Base):
         return len(self.attachments)
 
 
+class CalendarEventNotificationDraft(Base):
+    __tablename__ = "calendar_event_notification_drafts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    event_id: Mapped[int] = mapped_column(ForeignKey("calendar_events.id", ondelete="CASCADE"), index=True)
+    requested_by_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    recipient_user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(20), default="DRAFT", index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class CalendarEventAttachment(Base):
     __tablename__ = "calendar_event_attachments"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -295,6 +306,7 @@ class Notification(Base):
     kind: Mapped[str] = mapped_column(String(50))
     title: Mapped[str] = mapped_column(String(300))
     body: Mapped[str] = mapped_column(Text)
+    action_url: Mapped[str | None] = mapped_column(String(1000))
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

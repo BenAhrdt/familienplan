@@ -547,18 +547,20 @@ def integration_events(from_at: datetime, to_at: datetime, child_id: int | None 
         for child in children.values():
             result.extend(default_stay_periods(child, [row for row in rows if row.child_id == child.id], from_at, to_at, people.get(child.default_responsible_user_id, "Person")))
     if "read:appointments" in token.scopes or "read:holidays" in token.scopes:
-        query = select(CalendarEvent).where(or_(CalendarEvent.child_id.is_(None), CalendarEvent.child_id.in_(ids)),
+        query = select(CalendarEvent).where(or_(CalendarEvent.child_id.is_(None), CalendarEvent.child_id.in_(ids), cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id])),
             CalendarEvent.starts_at < to_at, CalendarEvent.ends_at > from_at,
             (CalendarEvent.event_type != "PRIVATE")
             | (CalendarEvent.created_by_id == user.id)
-            | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id]))
+            | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id])
+            | cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id]))
         if "read:private" not in token.scopes: query = query.where(CalendarEvent.is_private.is_(False))
         if user.role != Role.ADMIN:
             custom_labels = visible_custom_labels(db, user)
             query = query.where(or_(CalendarEvent.event_type.in_(user.allowed_event_types or []),
                                     CalendarEvent.event_type == "PRIVATE",
-                                    and_(CalendarEvent.event_type == "OTHER", CalendarEvent.custom_type_label.in_(custom_labels))))
-            query = query.where((CalendarEvent.is_private.is_(False)) | (CalendarEvent.created_by_id == user.id) | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id]))
+                                    and_(CalendarEvent.event_type == "OTHER", CalendarEvent.custom_type_label.in_(custom_labels)),
+                                    cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id])))
+            query = query.where((CalendarEvent.is_private.is_(False)) | (CalendarEvent.created_by_id == user.id) | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id]) | cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id]))
         for x in db.scalars(query.order_by(CalendarEvent.starts_at)):
             is_holiday = x.category == "HOLIDAY"
             if is_holiday and "read:holidays" not in token.scopes: continue

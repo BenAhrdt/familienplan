@@ -67,6 +67,22 @@ export type CalendarEvent = {
   recurrence_until: string | null;
   attachment_count: number;
 };
+export type CalendarEventNotification = {
+  id: number;
+  event_id: number;
+  event_title: string;
+  starts_at: string;
+  ends_at: string;
+  all_day: boolean;
+  child_id: number | null;
+  child_name: string | null;
+  recipient_user_id: number;
+  recipient_user_name: string;
+  requested_by_name: string;
+  status: string;
+  created_at: string;
+  sent_at: string | null;
+};
 export type CalendarEventAttachment = {
   id: number;
   event_id: number;
@@ -151,6 +167,7 @@ export type AppNotification = {
   kind: string;
   title: string;
   body: string;
+  action_url: string | null;
   read_at: string | null;
   created_at: string;
 };

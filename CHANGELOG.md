@@ -2,6 +2,16 @@
 
 Alle wesentlichen Änderungen an FamilienPlan werden hier dokumentiert. Die Versionierung folgt dem Schema MAJOR.MINOR.PATCH.
 
+## 0.1.136 – 7. Dezember 2026
+
+- Allgemeine Kalendertermine können jetzt weitere teilnehmende Personen enthalten, auch wenn kein Kind ausgewählt ist.
+- Beim Speichern lässt sich wählen, ob der Termin nur gespeichert oder zusätzlich eine Termin-Information für die ausgewählten Personen vorgemerkt werden soll.
+- Vorgemerkte Termin-Informationen werden gesammelt in einer Versandwarteschlange angezeigt und erst nach ausdrücklichem Klick als Benachrichtigung und E-Mail versendet.
+- Die versendende Person erhält analog zu Betreuungsanfragen automatisch eine eigene Kopie ohne aktive Entscheidungslinks.
+- Teilnehmende Personen können den für sie freigegebenen Termin direkt über die Benachrichtigung öffnen; die Termin-Informationen werden über eine neue Datenbankmigration gespeichert.
+
+Validierung: 108 Backend-Tests, 15 Frontend-Tests und Frontend-Produktionsbuild erfolgreich.
+
 ## 0.1.135 – 2. November 2026
 
 - Periodische Kalendertermine behalten beim Wechsel zwischen Sommer- und Winterzeit ihre lokale Uhrzeit.

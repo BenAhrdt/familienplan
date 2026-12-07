@@ -297,6 +297,7 @@ class NotificationOut(BaseModel):
     kind: str
     title: str
     body: str
+    action_url: str | None = None
     read_at: datetime | None
     created_at: datetime
 
@@ -391,6 +392,27 @@ class CalendarEventOut(CalendarEventCreate):
     color: str | None = None
     raw_data: dict | None = None
     attachment_count: int = 0
+
+
+class CalendarEventNotificationOut(BaseModel):
+    id: int
+    event_id: int
+    event_title: str
+    starts_at: datetime
+    ends_at: datetime
+    all_day: bool
+    child_id: int | None = None
+    child_name: str | None = None
+    recipient_user_id: int
+    recipient_user_name: str
+    requested_by_name: str
+    status: str
+    created_at: datetime
+    sent_at: datetime | None = None
+
+
+class CalendarEventNotificationBatch(BaseModel):
+    notification_ids: list[int] = Field(min_length=1, max_length=100)
 
 
 class CalendarEventAttachmentOut(BaseModel):

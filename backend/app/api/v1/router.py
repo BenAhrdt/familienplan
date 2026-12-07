@@ -27,8 +27,8 @@ from app.integrations import ensure_default_calendar_feeds, mail_config, queue_c
 from app.push import queue_push, vapid_config
 from app.recurrence import calendar_recurrence_dates
 from app.version import VERSION
-from app.models.entities import ApiToken, ApplicationSetting, Approval, AuditLog, Birthday, CalendarEvent, CalendarEventAttachment, CalendarSource, ChangeRequest, Child, ChildUserPermission, EmailLoginToken, HolidayPlan, HolidayPlanSegment, Invitation, Notification, PasswordResetToken, Permission, PlanStatus, PublicDecisionToken, PushSubscription, RecurrenceRule, Role, Session as UserSession, Stay, User
-from app.schemas import AuditPushSetting, BirthdayCreate, BirthdayOut, CalendarColorPreferences, CalendarDisplayPreferences, CalendarEventAttachmentOut, CalendarEventCreate, CalendarEventOut, CalendarTypeSettings, ChangeDecision, ChangeRequestEmailBatch, ChangeRequestEmailResend, ChangeRequestOut, ChildCreate, ChildOut, ChildUpdate, DraftChangeRequestUpdate, GroupPlanningCreate, GroupPlanningItem, HolidayOut, InstitutionResult, InvitationAccept, InvitationCreate, InvitationOut, Login, NotificationOut, PasswordChange, PasswordForgot, PasswordReset, PermissionSet, PersonAccessOut, PersonAccessUpdate, ProfileUpdate, PushSubscriptionCreate, SectionAccessSetting, SessionOut, SetupAdmin, SetupStatus, StayCreate, StayOut, StayUpdate, ThemeSetting, UserOut, WasteCalendarSetting
+from app.models.entities import ApiToken, ApplicationSetting, Approval, AuditLog, Birthday, CalendarEvent, CalendarEventAttachment, CalendarEventNotificationDraft, CalendarSource, ChangeRequest, Child, ChildUserPermission, EmailLoginToken, HolidayPlan, HolidayPlanSegment, Invitation, Notification, PasswordResetToken, Permission, PlanStatus, PublicDecisionToken, PushSubscription, RecurrenceRule, Role, Session as UserSession, Stay, User
+from app.schemas import AuditPushSetting, BirthdayCreate, BirthdayOut, CalendarColorPreferences, CalendarDisplayPreferences, CalendarEventAttachmentOut, CalendarEventCreate, CalendarEventNotificationBatch, CalendarEventNotificationOut, CalendarEventOut, CalendarTypeSettings, ChangeDecision, ChangeRequestEmailBatch, ChangeRequestEmailResend, ChangeRequestOut, ChildCreate, ChildOut, ChildUpdate, DraftChangeRequestUpdate, GroupPlanningCreate, GroupPlanningItem, HolidayOut, InstitutionResult, InvitationAccept, InvitationCreate, InvitationOut, Login, NotificationOut, PasswordChange, PasswordForgot, PasswordReset, PermissionSet, PersonAccessOut, PersonAccessUpdate, ProfileUpdate, PushSubscriptionCreate, SectionAccessSetting, SessionOut, SetupAdmin, SetupStatus, StayCreate, StayOut, StayUpdate, ThemeSetting, UserOut, WasteCalendarSetting
 from app.waste_calendar import awido_options, delete_waste_config, get_waste_config, list_waste_configs, save_waste_config, sync_waste_calendar
 
 router = APIRouter()
@@ -48,15 +48,16 @@ def require_event_view(db: Session, user: User, event_id: int) -> CalendarEvent:
     event = db.get(CalendarEvent, event_id)
     if not event:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Termin nicht gefunden")
-    visible_private = event.created_by_id == user.id or user.id in (event.visible_to_user_ids or [])
+    is_participant = user.id in (event.participant_user_ids or [])
+    visible_private = event.created_by_id == user.id or is_participant or user.id in (event.visible_to_user_ids or [])
     if (event.event_type == "PRIVATE" or event.is_private) and not visible_private and user.role != Role.ADMIN:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Termin nicht gefunden")
     if user.role != Role.ADMIN:
-        if event.child_id and not db.scalar(select(ChildUserPermission.id).where(ChildUserPermission.child_id == event.child_id, ChildUserPermission.user_id == user.id)):
+        if event.child_id and not is_participant and not db.scalar(select(ChildUserPermission.id).where(ChildUserPermission.child_id == event.child_id, ChildUserPermission.user_id == user.id)):
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Termin nicht gefunden")
-        if event.event_type not in (user.allowed_event_types or []) and event.event_type not in {"PRIVATE", "OTHER"}:
+        if not is_participant and event.event_type not in (user.allowed_event_types or []) and event.event_type not in {"PRIVATE", "OTHER"}:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Termin nicht gefunden")
-        if event.event_type == "OTHER":
+        if not is_participant and event.event_type == "OTHER":
             custom = next((item for item in custom_calendar_types(db) if item["name"] == event.custom_type_label), None)
             if not custom or user.id not in set(custom.get("visible_to_user_ids", []) + custom.get("editable_by_user_ids", [])):
                 raise HTTPException(status.HTTP_404_NOT_FOUND, "Termin nicht gefunden")
@@ -260,6 +261,7 @@ AUDIT_PUSH_ACTION_LABELS = {
     "CALENDAR_EVENT_CREATED": "hat einen Termin angelegt", "CALENDAR_EVENT_CHANGED": "hat einen Termin geändert", "CALENDAR_EVENT_DELETED": "hat einen Termin gelöscht",
     "CALENDAR_EVENT_SERIES_CREATED": "hat eine Terminserie angelegt", "CALENDAR_EVENT_SERIES_CHANGED": "hat eine Terminserie geändert", "CALENDAR_EVENT_SERIES_DELETED": "hat eine Terminserie gelöscht",
     "CALENDAR_EVENT_ATTACHMENT_ADDED": "hat einem Termin einen Anhang hinzugefügt", "CALENDAR_EVENT_ATTACHMENT_DELETED": "hat einen Terminanhang gelöscht",
+    "CALENDAR_EVENT_NOTIFICATION_DRAFT_CREATED": "hat eine Termin-Information vorgemerkt", "CALENDAR_EVENT_NOTIFICATION_DRAFT_DELETED": "hat eine vorgemerkte Termin-Information gelöscht", "CALENDAR_EVENT_NOTIFICATION_SENT": "hat eine Termin-Information versendet",
     "BIRTHDAY_CREATED": "hat einen Geburtstag angelegt", "BIRTHDAY_CHANGED": "hat einen Geburtstag geändert", "BIRTHDAY_DELETED": "hat einen Geburtstag gelöscht",
     "SECTION_ACCESS_CHANGED": "hat Rubrikenfreigaben geändert", "CALENDAR_EVENT_TYPES_CHANGED": "hat Terminarten und Freigaben geändert", "THEME_CHANGED": "hat die globale Darstellung geändert",
     "PERSONAL_CALENDAR_COLORS_CHANGED": "hat persönliche Kalenderfarben geändert", "PERSONAL_CALENDAR_DISPLAY_CHANGED": "hat die persönliche Kalenderanzeige geändert", "OWN_PROFILE_CHANGED": "hat das eigene Profil geändert",
@@ -354,19 +356,123 @@ def append_approval_comment(note: str | None, comment: str | None) -> str | None
     return f"{note.rstrip()}\n\n{marker}" if note and note.strip() else marker
 
 
-def notify(db: Session, user_id: int, kind: str, title: str, body: str, request_id: int | None = None, queue_email: bool = True):
-    notification = Notification(user_id=user_id, kind=kind, title=title, body=body)
-    db.add(notification)
-    db.flush()
-    event_key = f"notification:{notification.id}"
+def notify(db: Session, user_id: int, kind: str, title: str, body: str, request_id: int | None = None, queue_email: bool = True, action_url: str | None = None, email_footer: str | None = None):
     app_url = mail_config(db).get("app_url") or settings.app_origin
     request_item = db.get(ChangeRequest, request_id) if request_id else None
     action_path = change_request_calendar_path(db, request_item) if request_item else "/calendar"
-    action_url = f"{app_url.rstrip('/')}{action_path}"
+    action_url = action_url or f"{app_url.rstrip('/')}{action_path}"
+    notification = Notification(user_id=user_id, kind=kind, title=title, body=body, action_url=action_url)
+    db.add(notification)
+    db.flush()
+    event_key = f"notification:{notification.id}"
     if queue_email:
-        queue_mail(db, user_id, event_key, "notification.created", title, f"{body}\n\nÖffne FamilienPlan, um die Anfrage zu prüfen.", action_url, [request_id] if request_id else None)
+        queue_mail(db, user_id, event_key, "notification.created", title, f"{body}\n\n{email_footer or 'Öffne FamilienPlan, um die Anfrage zu prüfen.'}", action_url, [request_id] if request_id else None)
     queue_push(db, user_id, event_key, title, body, action_url)
     return notification
+
+
+def calendar_event_path(event: CalendarEvent) -> str:
+    return "/calendar?" + urlencode({"focus_date": event.starts_at.isoformat(), "focus_event": str(event.id)})
+
+
+def calendar_event_notification_payload(db: Session, item: CalendarEventNotificationDraft) -> dict:
+    event = db.get(CalendarEvent, item.event_id)
+    recipient = db.get(User, item.recipient_user_id)
+    requester = db.get(User, item.requested_by_id)
+    child = db.get(Child, event.child_id) if event and event.child_id else None
+    return {
+        "id": item.id,
+        "event_id": event.id,
+        "event_title": event.title,
+        "starts_at": event.starts_at,
+        "ends_at": event.ends_at,
+        "all_day": event.all_day,
+        "child_id": child.id if child else None,
+        "child_name": child.display_name if child else None,
+        "recipient_user_id": recipient.id,
+        "recipient_user_name": recipient.display_name,
+        "requested_by_name": requester.display_name,
+        "status": item.status,
+        "created_at": item.created_at,
+        "sent_at": item.sent_at,
+    }
+
+
+def prepare_calendar_event_notification_drafts(
+    db: Session,
+    event: CalendarEvent,
+    recipient_ids: list[int],
+    request: Request,
+    user: User,
+) -> None:
+    participant_ids = set(event.participant_user_ids or [])
+    invalid_ids = set(recipient_ids) - participant_ids
+    if invalid_ids:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Nur ausgewählte teilnehmende Personen können informiert werden")
+    for recipient_id in sorted(participant_ids):
+        if recipient_id == user.id:
+            continue
+        recipient = assert_person_visible(db, user, recipient_id)
+        if db.scalar(select(CalendarEventNotificationDraft.id).where(
+            CalendarEventNotificationDraft.event_id == event.id,
+            CalendarEventNotificationDraft.recipient_user_id == recipient.id,
+            CalendarEventNotificationDraft.status == "DRAFT",
+        )):
+            continue
+        item = CalendarEventNotificationDraft(
+            event_id=event.id,
+            requested_by_id=user.id,
+            recipient_user_id=recipient.id,
+            status="DRAFT",
+        )
+        db.add(item)
+        db.flush()
+        audit(db, request, "CALENDAR_EVENT_NOTIFICATION_DRAFT_CREATED", user.id, ("calendar_event_notification", str(item.id)), {"event_id": event.id, "recipient_user_id": recipient.id})
+
+
+def remove_stale_calendar_event_notification_drafts(db: Session, event: CalendarEvent) -> None:
+    participant_ids = set(event.participant_user_ids or [])
+    for item in db.scalars(select(CalendarEventNotificationDraft).where(
+        CalendarEventNotificationDraft.event_id == event.id,
+        CalendarEventNotificationDraft.status == "DRAFT",
+    )):
+        if item.recipient_user_id not in participant_ids:
+            db.delete(item)
+
+
+def send_calendar_event_notification(db: Session, item: CalendarEventNotificationDraft) -> dict:
+    event = db.get(CalendarEvent, item.event_id)
+    recipient = db.get(User, item.recipient_user_id)
+    if not event or not recipient or not recipient.is_active:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Der Termin oder die empfangende Person ist nicht mehr verfügbar")
+    if item.recipient_user_id not in (event.participant_user_ids or []):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Die Person nimmt an diesem Termin nicht mehr teil")
+    app_url = mail_config(db).get("app_url") or settings.app_origin
+    action_url = f"{app_url.rstrip('/')}{calendar_event_path(event)}"
+    child = db.get(Child, event.child_id) if event.child_id else None
+    child_text = f" für {child.display_name}" if child else ""
+    local_start = event.starts_at.astimezone(ZoneInfo(settings.app_timezone))
+    local_end = event.ends_at.astimezone(ZoneInfo(settings.app_timezone))
+    timing = "ganztägig" if event.all_day else f"{local_start.strftime('%d.%m.%Y %H:%M')}–{local_end.strftime('%H:%M')} Uhr"
+    body = f"{event.title}{child_text}\n{timing}\n\nDu bist als teilnehmende Person eingetragen. Eine Bestätigung ist nicht erforderlich."
+    title = f"Termin-Information: {event.title}"
+    email_footer = "Öffne FamilienPlan, um den Termin anzusehen."
+    notify(
+        db,
+        recipient.id,
+        "CALENDAR_EVENT_PARTICIPANT",
+        title,
+        body,
+        action_url=action_url,
+        email_footer=email_footer,
+    )
+    return {
+        "subject": f"Kopie: {title}",
+        "body": f"{body}\n\nDies ist eine Kopie ohne aktive Entscheidungslinks.\n\n{email_footer}",
+        "action_url": action_url,
+        "decision_request_ids": [],
+        "copy_to_self": True,
+    }
 
 
 def issue_session(db: Session, response: Response, user: User, remember: bool) -> SessionOut:
@@ -3019,15 +3125,16 @@ def calendar_series(db: Session = Depends(get_db), user: User = Depends(current_
         CalendarEvent.recurrence_group.is_not(None),
         (CalendarEvent.event_type != "PRIVATE")
         | (CalendarEvent.created_by_id == user.id)
-        | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id]),
+        | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id])
+        | cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id]),
     ).order_by(CalendarEvent.starts_at)
     if user.role != Role.ADMIN:
         custom_labels = visible_custom_calendar_labels(db, user)
         allowed_child_ids = list(db.scalars(select(ChildUserPermission.child_id).where(ChildUserPermission.user_id == user.id)))
         query = query.where(
-            ((CalendarEvent.child_id.is_(None)) | (CalendarEvent.child_id.in_(allowed_child_ids))),
-            ((CalendarEvent.is_private.is_(False)) | (CalendarEvent.created_by_id == user.id) | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id])),
-            or_(CalendarEvent.event_type.in_(user.allowed_event_types or []), CalendarEvent.event_type == "PRIVATE", and_(CalendarEvent.event_type == "OTHER", CalendarEvent.custom_type_label.in_(custom_labels))),
+            ((CalendarEvent.child_id.is_(None)) | (CalendarEvent.child_id.in_(allowed_child_ids)) | cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id])),
+            ((CalendarEvent.is_private.is_(False)) | (CalendarEvent.created_by_id == user.id) | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id]) | cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id])),
+            or_(CalendarEvent.event_type.in_(user.allowed_event_types or []), CalendarEvent.event_type == "PRIVATE", and_(CalendarEvent.event_type == "OTHER", CalendarEvent.custom_type_label.in_(custom_labels)), cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id])),
         )
     representatives: dict[str, CalendarEvent] = {}
     for event in db.scalars(query):
@@ -3517,13 +3624,14 @@ def calendar(from_at: datetime, to_at: datetime, db: Session = Depends(get_db), 
         CalendarEvent.ends_at > from_at,
         (CalendarEvent.event_type != "PRIVATE")
         | (CalendarEvent.created_by_id == user.id)
-        | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id]),
+        | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id])
+        | cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id]),
     )
     if user.role != Role.ADMIN:
-        query = query.where(or_(CalendarEvent.event_type.in_(user.allowed_event_types or []), CalendarEvent.event_type == "PRIVATE", and_(CalendarEvent.event_type == "OTHER", CalendarEvent.custom_type_label.in_(visible_custom_labels))))
-        query = query.where((CalendarEvent.is_private.is_(False)) | (CalendarEvent.created_by_id == user.id) | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id]))
+        query = query.where(or_(CalendarEvent.event_type.in_(user.allowed_event_types or []), CalendarEvent.event_type == "PRIVATE", and_(CalendarEvent.event_type == "OTHER", CalendarEvent.custom_type_label.in_(visible_custom_labels)), cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id])))
+        query = query.where((CalendarEvent.is_private.is_(False)) | (CalendarEvent.created_by_id == user.id) | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id]) | cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id]))
     if allowed_child_ids is not None:
-        query = query.where((CalendarEvent.child_id.is_(None)) | (CalendarEvent.child_id.in_(allowed_child_ids)))
+        query = query.where((CalendarEvent.child_id.is_(None)) | (CalendarEvent.child_id.in_(allowed_child_ids)) | cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id]))
     result = list(db.scalars(query.order_by(CalendarEvent.starts_at)))
     if user.role != Role.ADMIN:
         configured_custom_labels = {item["name"] for item in custom_calendar_types(db)}
@@ -3611,17 +3719,20 @@ def global_search(q: str, db: Session = Depends(get_db), user: User = Depends(cu
         matches(CalendarEvent.title, CalendarEvent.description),
         (CalendarEvent.event_type != "PRIVATE")
         | (CalendarEvent.created_by_id == user.id)
-        | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id]),
+        | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id])
+        | cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id]),
     )
     if user.role != Role.ADMIN:
         visible_custom_labels = visible_custom_calendar_labels(db, user)
         event_query = event_query.where(
-            or_(CalendarEvent.event_type.in_(user.allowed_event_types or []), CalendarEvent.event_type == "PRIVATE", and_(CalendarEvent.event_type == "OTHER", CalendarEvent.custom_type_label.in_(visible_custom_labels))),
+            or_(CalendarEvent.event_type.in_(user.allowed_event_types or []), CalendarEvent.event_type == "PRIVATE", and_(CalendarEvent.event_type == "OTHER", CalendarEvent.custom_type_label.in_(visible_custom_labels)), cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id])),
             (CalendarEvent.is_private.is_(False))
             | (CalendarEvent.created_by_id == user.id)
-            | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id]),
+            | cast(CalendarEvent.visible_to_user_ids, JSONB).contains([user.id])
+            | cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id]),
             (CalendarEvent.child_id.is_(None))
-            | (CalendarEvent.child_id.in_(allowed_child_ids or [])),
+            | (CalendarEvent.child_id.in_(allowed_child_ids or []))
+            | cast(CalendarEvent.participant_user_ids, JSONB).contains([user.id]),
         )
     found_events = [
         *db.scalars(
@@ -3850,8 +3961,70 @@ def delete_calendar_event_attachment(event_id: int, attachment_id: int, request:
     return Response(status_code=204)
 
 
+@router.get("/calendar-event-notifications", response_model=list[CalendarEventNotificationOut])
+def calendar_event_notification_drafts(db: Session = Depends(get_db), user: User = Depends(current_user)):
+    items = db.scalars(
+        select(CalendarEventNotificationDraft)
+        .where(
+            CalendarEventNotificationDraft.requested_by_id == user.id,
+            CalendarEventNotificationDraft.status == "DRAFT",
+        )
+        .order_by(CalendarEventNotificationDraft.created_at.desc())
+    )
+    return [calendar_event_notification_payload(db, item) for item in items]
+
+
+@router.post("/calendar-event-notifications/send-batch", status_code=202, dependencies=[Depends(require_csrf)])
+def send_calendar_event_notification_batch(data: CalendarEventNotificationBatch, request: Request, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    requested_ids = sorted(set(data.notification_ids))
+    items = list(db.scalars(
+        select(CalendarEventNotificationDraft)
+        .where(
+            CalendarEventNotificationDraft.id.in_(requested_ids),
+            CalendarEventNotificationDraft.requested_by_id == user.id,
+            CalendarEventNotificationDraft.status == "DRAFT",
+        )
+        .with_for_update()
+    ))
+    if len(items) != len(requested_ids):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Mindestens eine Termin-Information wurde nicht gefunden")
+    copy_entries = []
+    for item in items:
+        copy_entries.append(send_calendar_event_notification(db, item))
+        item.status = "SENT"
+        item.sent_at = utcnow()
+        audit(db, request, "CALENDAR_EVENT_NOTIFICATION_SENT", user.id, ("calendar_event_notification", str(item.id)), {"event_id": item.event_id, "recipient_user_id": item.recipient_user_id})
+    queue_mail_batch(
+        db,
+        user.id,
+        f"notification-calendar-event-copy-batch:{user.id}:{uuid.uuid4().hex}",
+        "notification.resend",
+        copy_entries,
+        subject=copy_entries[0]["subject"] if len(copy_entries) == 1 else f"Kopie: {len(copy_entries)} Termin-Informationen",
+    )
+    db.commit()
+    return {"sent": len(items)}
+
+
+@router.delete("/calendar-event-notifications/{notification_id}", status_code=204, dependencies=[Depends(require_csrf)])
+def delete_calendar_event_notification_draft(notification_id: int, request: Request, db: Session = Depends(get_db), user: User = Depends(current_user)):
+    item = db.scalar(select(CalendarEventNotificationDraft).where(
+        CalendarEventNotificationDraft.id == notification_id,
+        CalendarEventNotificationDraft.requested_by_id == user.id,
+        CalendarEventNotificationDraft.status == "DRAFT",
+    ))
+    if not item:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Termin-Information nicht gefunden")
+    audit(db, request, "CALENDAR_EVENT_NOTIFICATION_DRAFT_DELETED", user.id, ("calendar_event_notification", str(item.id)), {"event_id": item.event_id, "recipient_user_id": item.recipient_user_id})
+    db.delete(item)
+    db.commit()
+    return Response(status_code=204)
+
+
 @router.post("/calendar", response_model=CalendarEventOut, status_code=201, dependencies=[Depends(require_csrf)])
-def create_calendar_event(data: CalendarEventCreate, request: Request, db: Session = Depends(get_db), user: User = Depends(current_user)):
+def create_calendar_event(data: CalendarEventCreate, request: Request, participant_notifications: str = "none", db: Session = Depends(get_db), user: User = Depends(current_user)):
+    if participant_notifications not in {"none", "prepare"}:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Ungültige Versandoption für Termin-Informationen")
     if data.event_type == "BIRTHDAY":
         raise HTTPException(422, "Bitte Geburtstage mit Namen und Geburtsdatum über /birthdays anlegen")
     waste_section_allowed = data.event_type == "WASTE" and user.id in section_access(db)["waste_collection"]
@@ -3901,15 +4074,19 @@ def create_calendar_event(data: CalendarEventCreate, request: Request, db: Sessi
         db.add(event)
         created.append(event)
     db.flush()
+    if participant_notifications == "prepare":
+        prepare_calendar_event_notification_drafts(db, created[0], data.participant_user_ids, request, user)
     audit(db, request, "CALENDAR_EVENT_SERIES_CREATED" if group else "CALENDAR_EVENT_CREATED", user.id, ("calendar_event", str(created[0].id)), {"title": data.title, "event_type": data.event_type, "starts_at": data.starts_at.isoformat(), "ends_at": data.ends_at.isoformat(), "occurrences": len(created)})
     db.commit()
     return created[0]
 
 
 @router.put("/calendar/{event_id}", response_model=CalendarEventOut, dependencies=[Depends(require_csrf)])
-def update_calendar_event(event_id: int, data: CalendarEventCreate, request: Request, scope: str = "occurrence", db: Session = Depends(get_db), user: User = Depends(current_user)):
+def update_calendar_event(event_id: int, data: CalendarEventCreate, request: Request, scope: str = "occurrence", participant_notifications: str = "none", db: Session = Depends(get_db), user: User = Depends(current_user)):
     if scope not in {"occurrence", "future", "series"}:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Ungültiger Änderungsumfang")
+    if participant_notifications not in {"none", "prepare"}:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Ungültige Versandoption für Termin-Informationen")
     event = db.get(CalendarEvent, event_id)
     if not event:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Termin nicht gefunden")
@@ -3946,7 +4123,9 @@ def update_calendar_event(event_id: int, data: CalendarEventCreate, request: Req
             targets_query = targets_query.where(CalendarEvent.starts_at >= event.starts_at)
             for previous in db.scalars(select(CalendarEvent).where(CalendarEvent.recurrence_group == old_group, CalendarEvent.starts_at < event.starts_at)):
                 previous.recurrence_until = event.starts_at - timedelta(seconds=1)
-        for old_event in db.scalars(targets_query):
+        old_events = list(db.scalars(targets_query))
+        db.execute(delete(CalendarEventNotificationDraft).where(CalendarEventNotificationDraft.event_id.in_([old_event.id for old_event in old_events])))
+        for old_event in old_events:
             db.delete(old_event)
         replacements = []
         for cursor, occurrence_end in calendar_recurrence_dates(
@@ -3972,6 +4151,8 @@ def update_calendar_event(event_id: int, data: CalendarEventCreate, request: Req
             db.add(replacement)
             replacements.append(replacement)
         db.flush()
+        if participant_notifications == "prepare":
+            prepare_calendar_event_notification_drafts(db, replacements[0], data.participant_user_ids, request, user)
         audit(db, request, "CALENDAR_EVENT_SERIES_CHANGED", user.id, ("calendar_event_series", group), {"title": data.title, "event_type": data.event_type, "scope": scope, "starts_at": data.starts_at.isoformat(), "ends_at": data.ends_at.isoformat(), "occurrences": len(replacements)})
         db.commit()
         return replacements[0]
@@ -3988,6 +4169,9 @@ def update_calendar_event(event_id: int, data: CalendarEventCreate, request: Req
     event.custom_type_label = data.custom_type_label
     event.visible_to_user_ids = data.visible_to_user_ids
     event.participant_user_ids = data.participant_user_ids
+    remove_stale_calendar_event_notification_drafts(db, event)
+    if participant_notifications == "prepare":
+        prepare_calendar_event_notification_drafts(db, event, data.participant_user_ids, request, user)
     if event.recurrence_group and scope == "occurrence":
         event.recurrence_group = None
         event.recurrence_frequency = None
@@ -4015,6 +4199,7 @@ def delete_calendar_event(event_id: int, request: Request, scope: str = "occurre
         targets = list(db.scalars(select(CalendarEvent).where(CalendarEvent.recurrence_group == event.recurrence_group)))
     elif scope == "future" and event.recurrence_group:
         targets = list(db.scalars(select(CalendarEvent).where(CalendarEvent.recurrence_group == event.recurrence_group, CalendarEvent.starts_at >= event.starts_at)))
+    db.execute(delete(CalendarEventNotificationDraft).where(CalendarEventNotificationDraft.event_id.in_([target.id for target in targets])))
     for target in targets:
         db.delete(target)
     audit(db, request, "CALENDAR_EVENT_SERIES_DELETED" if len(targets) > 1 else "CALENDAR_EVENT_DELETED", user.id, ("calendar_event", str(event_id)), {"title": event.title, "event_type": event.event_type, "starts_at": event.starts_at.isoformat(), "scope": scope, "affected": len(targets)})

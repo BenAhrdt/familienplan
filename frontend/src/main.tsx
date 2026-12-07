@@ -66,6 +66,7 @@ import {
   Birthday,
   CalendarEvent,
   CalendarEventAttachment,
+  CalendarEventNotification,
   ChangeRequest,
   Child,
   EventType,
@@ -694,6 +695,10 @@ function calendarTargetFromLocation(): CalendarTarget | null {
   const params = new URLSearchParams(location.search);
   const startsAt = params.get("focus_date");
   if (!startsAt) return null;
+  const eventId = Number(params.get("focus_event"));
+  if (Number.isFinite(eventId) && eventId > 0) {
+    return { kind: "event", id: eventId, startsAt, focusOnly: true };
+  }
   const stayId = Number(params.get("focus_stay"));
   return {
     kind: "stay",
@@ -1574,6 +1579,7 @@ function CalendarScreen({
     [stays, setStays] = useState<Stay[]>([]),
     [series, setSeries] = useState<Stay[]>([]),
     [requests, setRequests] = useState<ChangeRequest[]>([]),
+    [eventNotificationDrafts, setEventNotificationDrafts] = useState<CalendarEventNotification[]>([]),
     [requestsLoaded, setRequestsLoaded] = useState(false),
     [requestHistory, setRequestHistory] = useState<ChangeRequest[] | null>(null),
     [holidays, setHolidays] = useState<Array<Holiday & { state: string }>>([]),
@@ -1623,6 +1629,7 @@ function CalendarScreen({
     [repeatKind, setRepeatKind] = useState("once"),
     [eventRepeatKind, setEventRepeatKind] = useState("once"),
     [eventType, setEventType] = useState<EventType>("GENERAL"),
+    [eventNotifyParticipants, setEventNotifyParticipants] = useState(false),
     [eventAllDay, setEventAllDay] = useState(true),
     [adminDeleteChoice, setAdminDeleteChoice] = useState<{
       stayId: number;
@@ -1713,7 +1720,9 @@ function CalendarScreen({
   }, [requests]);
   const sessionUserId = getSessionUser()?.id;
   const [requestBatchBusy, setRequestBatchBusy] = useState<"send" | "resend" | "copy" | null>(null);
+  const [eventNotificationBatchBusy, setEventNotificationBatchBusy] = useState<"send" | null>(null);
   const [selectedDraftRequestIds, setSelectedDraftRequestIds] = useState<number[]>([]);
+  const [selectedEventNotificationIds, setSelectedEventNotificationIds] = useState<number[]>([]);
   const [selectedResendRequestIds, setSelectedResendRequestIds] = useState<number[]>([]);
   const [requestNotice, setRequestNotice] = useState("");
   const draftRequests = requests.filter((request) => request.status === "DRAFT" && request.requested_by_id === sessionUserId);
@@ -1731,7 +1740,8 @@ function CalendarScreen({
   useEffect(() => {
     setSelectedDraftRequestIds((current) => current.filter((id) => draftRequests.some((request) => request.id === id)));
     setSelectedResendRequestIds((current) => current.filter((id) => resendableRequests.some((request) => request.id === id)));
-  }, [requests]);
+    setSelectedEventNotificationIds((current) => current.filter((id) => eventNotificationDrafts.some((item) => item.id === id)));
+  }, [requests, eventNotificationDrafts]);
   useEffect(() => {
     if (open === "event" && eventType === "BIRTHDAY" && !editingEvent) {
       setOpen(null);
@@ -1751,6 +1761,9 @@ function CalendarScreen({
     }).catch(() => {
       if (currentRequestLoadVersion === requestLoadVersion.current) setRequestsLoaded(true);
     });
+    api<CalendarEventNotification[]>("/calendar-event-notifications")
+      .then(setEventNotificationDrafts)
+      .catch(() => setEventNotificationDrafts([]));
     api<Stay[]>("/stay-series").then(setSeries);
     api<CalendarEvent[]>("/calendar-series").then(setEventSeries);
     api<Birthday[]>("/birthdays").then(setCustomBirthdays);
@@ -1854,6 +1867,33 @@ function CalendarScreen({
       setError((x as Error).message);
     } finally {
       setRequestBatchBusy(null);
+    }
+  }
+  async function sendEventNotificationDrafts(notificationIds: number[]) {
+    if (!notificationIds.length) return;
+    setEventNotificationBatchBusy("send");
+    setError("");
+    try {
+      await api("/calendar-event-notifications/send-batch", {
+        method: "POST",
+        body: JSON.stringify({ notification_ids: notificationIds }),
+      });
+      setSelectedEventNotificationIds([]);
+      setRequestNotice(notificationIds.length === 1 ? "Die Termin-Information wurde zum Versand gegeben." : `${notificationIds.length} Termin-Informationen wurden zum Versand gegeben.`);
+      load();
+    } catch (x) {
+      setError((x as Error).message);
+    } finally {
+      setEventNotificationBatchBusy(null);
+    }
+  }
+  async function deleteEventNotificationDraft(item: CalendarEventNotification) {
+    setError("");
+    try {
+      await api(`/calendar-event-notifications/${item.id}`, { method: "DELETE" });
+      load();
+    } catch (x) {
+      setError((x as Error).message);
     }
   }
   async function deleteDraft(request: ChangeRequest) {
@@ -1991,10 +2031,11 @@ function CalendarScreen({
             : 1;
     const eventMonthly = eventRepeatKind.startsWith("monthly");
     try {
+      const notificationQuery = `participant_notifications=${eventNotifyParticipants ? "prepare" : "none"}`;
       await api(
         editingEvent
-          ? `/calendar/${editingEvent.id}?scope=${eventEditScope}`
-          : "/calendar",
+          ? `/calendar/${editingEvent.id}?scope=${eventEditScope}&${notificationQuery}`
+          : `/calendar?${notificationQuery}`,
         {
         method: editingEvent ? "PUT" : "POST",
         body: JSON.stringify({
@@ -2037,6 +2078,7 @@ function CalendarScreen({
       setStayToConvert(null);
       setSelectedDay(null);
       setEventRepeatKind("once");
+      setEventNotifyParticipants(false);
       load();
     } catch (x) {
       setError((x as Error).message);
@@ -2216,6 +2258,7 @@ function CalendarScreen({
     );
     setEditingDraftRequest(null);
     setEditingEvent(event);
+    setEventNotifyParticipants(false);
     setEventType(event.event_type || "GENERAL");
     setSelectedCustomTypeId(customEventTypes.find((type) => type.name === event.custom_type_label)?.id || "");
     setEventAllDay(event.all_day);
@@ -2717,6 +2760,65 @@ function CalendarScreen({
           <p>Alle Einträge als Termine mit passender Terminart planen.</p>
         </div>
       </header>
+      {eventNotificationDrafts.length > 0 && (
+        <section className="change-requests draft-requests">
+          <h2>Termin-Informationen</h2>
+          <p className="muted">Diese Informationen sind vorgemerkt, aber noch nicht versendet.</p>
+          {requestNotice && <p className="success">{requestNotice}</p>}
+          {error && !open && <p className="error">{error}</p>}
+          {eventNotificationDrafts.length > 1 && (
+            <div className="request-bulk-actions">
+              <label className="request-select">
+                <input
+                  type="checkbox"
+                  checked={selectedEventNotificationIds.length === eventNotificationDrafts.length}
+                  onChange={(event) => setSelectedEventNotificationIds(event.target.checked ? eventNotificationDrafts.map((item) => item.id) : [])}
+                />
+                <span>Alle Informationen auswählen</span>
+              </label>
+              <button
+                type="button"
+                className="secondary"
+                disabled={!selectedEventNotificationIds.length || eventNotificationBatchBusy !== null}
+                onClick={() => sendEventNotificationDrafts(selectedEventNotificationIds)}
+              >
+                {eventNotificationBatchBusy === "send" ? "Wird versendet …" : "Ausgewählte versenden"}
+              </button>
+            </div>
+          )}
+          {eventNotificationDrafts.map((item) => (
+            <article key={item.id}>
+              <div>
+                <strong>{item.event_title}</strong>
+                <small>
+                  An {item.recipient_user_name} · {item.all_day
+                    ? new Date(item.starts_at).toLocaleDateString("de-DE")
+                    : `${new Date(item.starts_at).toLocaleString("de-DE")} – ${new Date(item.ends_at).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })}`}
+                  {item.child_name ? ` · ${item.child_name}` : ""}
+                </small>
+              </div>
+              <div className="request-actions">
+                {eventNotificationDrafts.length > 1 && (
+                  <label className="request-select">
+                    <input
+                      type="checkbox"
+                      checked={selectedEventNotificationIds.includes(item.id)}
+                      onChange={(event) => setSelectedEventNotificationIds((current) => event.target.checked
+                        ? [...current, item.id]
+                        : current.filter((id) => id !== item.id))}
+                    />
+                    <span>Auswählen</span>
+                  </label>
+                )}
+                <button className="secondary" onClick={() => sendEventNotificationDrafts([item.id])} disabled={eventNotificationBatchBusy !== null}>
+                  {eventNotificationBatchBusy === "send" ? "Wird versendet …" : "Information versenden"}
+                </button>
+                <button className="secondary danger" onClick={() => deleteEventNotificationDraft(item)}>Entfernen</button>
+              </div>
+            </article>
+          ))}
+        </section>
+      )}
       {draftRequests.length > 0 && (
         <section className="change-requests draft-requests">
           <h2>Entwürfe</h2>
@@ -3078,7 +3180,7 @@ function CalendarScreen({
           >
             <ChevronRight />
           </button>
-          {canWriteCalendar && <button className="calendar-create" onClick={() => { setEditingEvent(null); setStayToConvert(null); setEventType("GENERAL"); setEventRepeatKind("once"); setEventAllDay(true); setSelectedDay(null); setOpen("event"); }}><Plus size={18}/> Termin anlegen</button>}
+          {canWriteCalendar && <button className="calendar-create" onClick={() => { setEditingEvent(null); setStayToConvert(null); setEventType("GENERAL"); setEventRepeatKind("once"); setEventNotifyParticipants(false); setEventAllDay(true); setSelectedDay(null); setOpen("event"); }}><Plus size={18}/> Termin anlegen</button>}
         </header>
         <div className="weekdays">
           {["Mo", "Di", "Mi", "Do", "Fr", "Sa", "So"].map((day) => (
@@ -3169,6 +3271,7 @@ function CalendarScreen({
                   setEditingEvent(null);
                   setEventType("GENERAL");
                   setEventRepeatKind("once");
+                  setEventNotifyParticipants(false);
                   setEventAllDay(true);
                   setError("");
                   setOpen("event");
@@ -3379,7 +3482,7 @@ function CalendarScreen({
           <button onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() - 1, 1))} aria-label="Vorheriger Monat"><ChevronLeft /></button>
           <h2>{month.toLocaleDateString("de-DE", { month: "long", year: "numeric" })}</h2>
           <button onClick={() => setMonth(new Date(month.getFullYear(), month.getMonth() + 1, 1))} aria-label="Nächster Monat"><ChevronRight /></button>
-          {canWriteCalendar && <button className="calendar-create" onClick={() => { setEditingEvent(null); setStayToConvert(null); setEventType("GENERAL"); setEventRepeatKind("once"); setEventAllDay(true); setSelectedDay(null); setOpen("event"); }}><Plus size={18}/> Termin anlegen</button>}
+          {canWriteCalendar && <button className="calendar-create" onClick={() => { setEditingEvent(null); setStayToConvert(null); setEventType("GENERAL"); setEventRepeatKind("once"); setEventNotifyParticipants(false); setEventAllDay(true); setSelectedDay(null); setOpen("event"); }}><Plus size={18}/> Termin anlegen</button>}
         </footer>
       </section>
       {mobileDayAgenda("bottom")}
@@ -3486,8 +3589,20 @@ function CalendarScreen({
                   name="participant_user_ids"
                   items={people.filter((person) => person.id !== (editingEvent?.created_by_id || getSessionUser()?.id) && (getSessionUser()?.role === "ADMIN" || getSessionUser()?.allowed_person_color_ids?.includes(person.id))).map((person) => ({id:person.id,label:person.display_name,color:person.color}))}
                   values={editingEvent?.participant_user_ids || []}
-                  hint="Die Grundfarbe und die Farben der ausgewählten Personen werden im Kalender gleichmäßig diagonal aufgeteilt."
+                  hint="Die ausgewählten Personen werden am Termin hinterlegt."
                 />
+                <fieldset className="notification-choice">
+                  <legend>Information an teilnehmende Personen</legend>
+                  <label className="check">
+                    <input type="radio" name="participant_notification" checked={!eventNotifyParticipants} onChange={() => setEventNotifyParticipants(false)} />
+                    <span>Nur speichern</span>
+                  </label>
+                  <label className="check">
+                    <input type="radio" name="participant_notification" checked={eventNotifyParticipants} onChange={() => setEventNotifyParticipants(true)} />
+                    <span>Information zum Versenden vormerken</span>
+                  </label>
+                  <p className="hint">Der Termin wird sofort gespeichert. Die Information wird erst in der Planung versendet.</p>
+                </fieldset>
                 <EventDateFields
                   key={`event-dates-${editingEvent?.id || stayToConvert?.id || "new"}`}
                   allDay={eventAllDay}
@@ -6199,6 +6314,16 @@ function App() {
                 <small>
                   {new Date(item.created_at).toLocaleString("de-DE")}
                 </small>
+                {item.action_url && (
+                  <button
+                    onClick={async () => {
+                      if (!item.read_at) await api(`/notifications/${item.id}/read`, { method: "POST" });
+                      location.href = item.action_url!;
+                    }}
+                  >
+                    Ansehen
+                  </button>
+                )}
                 {!item.read_at && (
                   <button
                     onClick={async () => {
